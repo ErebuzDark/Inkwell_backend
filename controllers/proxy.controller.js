@@ -21,17 +21,32 @@ export const proxyStream = async (req, res) => {
       }
     }
 
-    // Default User-Agent to a common desktop one to avoid mobile-specific blocks
-    if (!headers['User-Agent'] && !headers['user-agent']) {
-      headers['user-agent'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
-    }
+    const decodedUrl = decodeURIComponent(url);
+    let targetUrl = null;
+    try {
+      targetUrl = new URL(decodedUrl);
+    } catch (e) {}
 
-    // Auto-set Referer if missing to match the target domain
-    if (!headers['Referer'] && !headers['referer']) {
-      try {
-        const targetUrl = new URL(decodeURIComponent(url));
+    const isMangaDex = targetUrl && (
+      targetUrl.hostname === 'mangadex.org' ||
+      targetUrl.hostname.endsWith('.mangadex.org') ||
+      targetUrl.hostname.endsWith('.mangadex.network')
+    );
+
+    if (isMangaDex) {
+      // MangaDex redirects browser UAs on uploads.mangadex.org to /edge/challenge
+      headers['user-agent'] = 'Inkwell-MangaReader/1.0';
+      delete headers['User-Agent'];
+    } else {
+      // Default User-Agent to a common desktop one to avoid mobile-specific blocks
+      if (!headers['User-Agent'] && !headers['user-agent']) {
+        headers['user-agent'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
+      }
+
+      // Auto-set Referer if missing to match the target domain
+      if (!headers['Referer'] && !headers['referer'] && targetUrl) {
         headers['referer'] = targetUrl.origin + '/';
-      } catch (e) {}
+      }
     }
 
     // Forward Range header from client to support seeking
@@ -41,7 +56,7 @@ export const proxyStream = async (req, res) => {
 
     const response = await axios({
       method: 'get',
-      url: decodeURIComponent(url),
+      url: decodedUrl,
       headers: headers,
       responseType: 'stream',
       timeout: 15000,
