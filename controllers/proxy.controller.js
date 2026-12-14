@@ -1,5 +1,13 @@
 import axios from 'axios';
 
+const isBlockedHost = (hostname = '') => {
+  const h = hostname.toLowerCase();
+  if (!h || h === 'localhost' || h.endsWith('.local') || h === '::1') return true;
+  if (/^(127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(h)) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true;
+  return false;
+};
+
 /**
  * Proxy a stream request with custom headers
  * Handles M3U8 manifest rewriting to ensure segments also go through the proxy.
@@ -25,7 +33,13 @@ export const proxyStream = async (req, res) => {
     let targetUrl = null;
     try {
       targetUrl = new URL(decodedUrl);
-    } catch (e) {}
+    } catch (e) {
+      return res.status(400).json({ error: 'Invalid target URL' });
+    }
+
+    if (!['http:', 'https:'].includes(targetUrl.protocol) || isBlockedHost(targetUrl.hostname)) {
+      return res.status(403).json({ error: 'Target URL not allowed' });
+    }
 
     const isMangaDex = targetUrl && (
       targetUrl.hostname === 'mangadex.org' ||
@@ -65,17 +79,17 @@ export const proxyStream = async (req, res) => {
 
     const contentType = response.headers['content-type'];
     res.setHeader('Content-Type', contentType || 'application/octet-stream');
-    
+
     // Copy essential cache and streaming headers from source
     if (response.headers['cache-control']) res.setHeader('Cache-Control', response.headers['cache-control']);
     if (response.headers['expires']) res.setHeader('Expires', response.headers['expires']);
     if (response.headers['content-length']) res.setHeader('Content-Length', response.headers['content-length']);
     if (response.headers['accept-ranges']) res.setHeader('Accept-Ranges', response.headers['accept-ranges']);
     if (response.headers['content-range']) res.setHeader('Content-Range', response.headers['content-range']);
-    
+
     // If it's a partial content response, return 206
     if (response.status === 206) {
-       res.status(206);
+      res.status(206);
     }
 
     // Handle M3U8 rewriting (Playlist Manifests)
@@ -84,24 +98,24 @@ export const proxyStream = async (req, res) => {
       response.data.on('data', chunk => { manifest += chunk.toString(); });
       response.data.on('end', () => {
         const baseUrl = new URL(url).origin + new URL(url).pathname.substring(0, new URL(url).pathname.lastIndexOf('/') + 1);
-        
+
         // Rewrite lines that are URLs (don't start with #)
         const lines = manifest.split('\n');
         const rewrittenLines = lines.map(line => {
           const trimmed = line.trim();
           if (!trimmed || trimmed.startsWith('#')) return line;
-          
+
           // Resolve relative URLs to absolute
           let absoluteUrl = trimmed;
           if (!trimmed.startsWith('http')) {
-             absoluteUrl = new URL(trimmed, baseUrl).href;
+            absoluteUrl = new URL(trimmed, baseUrl).href;
           }
-          
+
           // Encode back into this proxy endpoint
           const proxyUrl = `${req.protocol}://${req.get('host')}/api/proxy?url=${encodeURIComponent(absoluteUrl)}&headers=${encodeURIComponent(customHeadersStr || '')}`;
           return proxyUrl;
         });
-        
+
         res.send(rewrittenLines.join('\n'));
       });
     } else {
@@ -112,7 +126,13 @@ export const proxyStream = async (req, res) => {
   } catch (error) {
     console.error('Proxy Error:', error.message);
     if (error.response) {
-      res.status(error.response.status).send(error.response.data);
+      if (error.response.data && typeof error.response.data.destroy === 'function') {
+        error.response.data.destroy();
+      }
+      res.status(error.response.status).json({
+        error: 'Upstream Request Failed',
+        status: error.response.status,
+      });
     } else {
       res.status(500).json({ error: 'Proxy Request Failed', details: error.message });
     }

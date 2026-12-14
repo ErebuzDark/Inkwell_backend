@@ -155,23 +155,40 @@ export async function mdGetPopularManga(page = 1) {
 }
 
 export async function mdGetMangaDetail(id) {
-    const [mangaRes, chaptersRes] = await Promise.all([
+    const feedParams = {
+        translatedLanguage: ['en'],
+        contentRating: COMMON_PARAMS.contentRating,
+        'order[chapter]': 'desc',
+        limit: 500,
+        includes: ['scanlation_group'],
+    };
+
+    const [mangaRes, firstFeedRes] = await Promise.all([
         mdApi.get(`/manga/${id}`, {
             params: { includes: ['cover_art', 'author', 'artist'] },
         }),
-        mdApi.get(`/manga/${id}/feed`, {
-            params: {
-                translatedLanguage: ['en'],
-                contentRating: COMMON_PARAMS.contentRating,
-                'order[chapter]': 'desc',
-                limit: 500,
-                includes: ['scanlation_group'],
-            },
-        }),
+        mdApi.get(`/manga/${id}/feed`, { params: { ...feedParams, offset: 0 } }),
     ]);
 
+    let allChapters = firstFeedRes.data.data || [];
+    const total = firstFeedRes.data.total || allChapters.length;
+
+    // Fetch up to 2 additional pages (1500 chapters max) for long-running series
+    if (total > 500) {
+        const extraOffsets = [500];
+        if (total > 1000) extraOffsets.push(1000);
+        const extraResponses = await Promise.all(
+            extraOffsets.map((offset) =>
+                mdApi.get(`/manga/${id}/feed`, { params: { ...feedParams, offset } })
+            )
+        );
+        for (const res of extraResponses) {
+            allChapters = allChapters.concat(res.data.data || []);
+        }
+    }
+
     const manga = mapManga(mangaRes.data.data);
-    const chapters = chaptersRes.data.data.map(mapChapter);
+    const chapters = allChapters.map(mapChapter);
 
     return { ...manga, chapters };
 }

@@ -22,6 +22,14 @@ import {
     mdGetTrending,
 } from './mangadex.service.js';
 
+import {
+    isConsumetId,
+    searchConsumetManga,
+    getConsumetMangaDetail,
+    getConsumetChapterPages,
+    findFallbackChapters,
+} from './consumetManga.service.js';
+
 // Cache TTLs (seconds)
 const CACHE_LIST = 10 * 60;   // 10 min  — popular / latest lists
 const CACHE_DETAIL = 15 * 60;   // 15 min  — manga detail + chapter list
@@ -71,10 +79,38 @@ export async function getPopularManga(page = 1) {
 
 /**
  * Get full manga detail including chapter list.
+ * Falls back to Consumet providers when MangaDex has 0 readable chapters.
  */
 export async function getMangaDetail(id) {
     const key = `detail_${id}`;
-    return cached(key, CACHE_DETAIL, () => mdGetMangaDetail(id));
+    return cached(key, CACHE_DETAIL, async () => {
+        if (isConsumetId(id)) {
+            return getConsumetMangaDetail(id);
+        }
+
+        const detail = await mdGetMangaDetail(id);
+        if (!detail) return null;
+
+        const readableChapters = (detail.chapters || []).filter(
+            (ch) => !ch.externalUrl && ch.pages > 0
+        );
+
+        if (readableChapters.length > 0) {
+            return { ...detail, chapters: readableChapters };
+        }
+
+        // MangaDex has no hosted chapters (DMCA, licensed, or external-only) — try fallback
+        const { chapters: fallbackChapters, fallbackSource } = await findFallbackChapters(detail.title);
+        if (fallbackChapters.length > 0) {
+            return {
+                ...detail,
+                chapters: fallbackChapters,
+                source: `mangadex+${fallbackSource}`,
+            };
+        }
+
+        return detail;
+    });
 }
 
 /**
@@ -83,23 +119,61 @@ export async function getMangaDetail(id) {
 export async function getChapterPages(chapterId) {
     const key = `chapter_${chapterId}`;
     return cached(key, CACHE_CHAPTER, () => {
-        const isMangaDexId = /^[0-9a-f-]{36}$/.test(chapterId);
+        if (isConsumetId(chapterId)) {
+            return getConsumetChapterPages(chapterId);
+        }
 
+        const isMangaDexId = /^[0-9a-f-]{36}$/.test(chapterId);
         if (isMangaDexId) {
             return mdGetChapterPages(chapterId);
         }
 
-        console.warn(`[data] Attempted to fetch non-MangaDex chapter ID: ${chapterId}`);
-        throw new Error('Chapter pages unavailable: the scraper is disabled and this ID is incompatible.');
+        console.warn(`[data] Incompatible chapter ID: ${chapterId}`);
+        throw new Error('Chapter pages unavailable: unsupported chapter ID.');
     });
 }
 
 /**
  * Search manga by query + optional filters.
+ * Blends WeebCentral/MangaPill results on text queries so missing manhwa/manhua appear.
  */
 export async function searchManga(query = '', filters = {}) {
     const key = `search_${query}_${JSON.stringify(filters)}`;
-    return cached(key, CACHE_SEARCH, () => mdSearchManga(query, filters));
+    return cached(key, CACHE_SEARCH, async () => {
+        const hasQuery = Boolean(query && query.trim());
+        const page = parseInt(filters.page) || 1;
+        const hasTagFilters = Boolean(filters.genre || filters.genres || filters.excludeGenres || filters.type || filters.status || filters.rating);
+
+        if (!hasQuery || page > 1 || hasTagFilters) {
+            return mdSearchManga(query, filters);
+        }
+
+        const [mdRes, fallbackList] = await Promise.all([
+            mdSearchManga(query, filters).catch((err) => {
+                console.warn('[data] MangaDex search failed:', err.message);
+                return { results: [], total: 0, totalPages: 1, currentPage: 1, source: 'mangadex' };
+            }),
+            searchConsumetManga(query).catch(() => []),
+        ]);
+
+        const seenTitles = new Set(
+            mdRes.results.map((m) => m.title.toLowerCase().replace(/[^a-z0-9]/g, ''))
+        );
+        const uniqueFallback = fallbackList.filter((m) => {
+            const norm = m.title.toLowerCase().replace(/[^a-z0-9]/g, '');
+            if (!norm || seenTitles.has(norm)) return false;
+            seenTitles.add(norm);
+            return true;
+        });
+
+        const merged = [...mdRes.results, ...uniqueFallback];
+        return {
+            ...mdRes,
+            results: merged,
+            total: Math.max(mdRes.total || 0, merged.length),
+            source: uniqueFallback.length > 0 ? 'mangadex+weebcentral' : mdRes.source,
+        };
+    });
 }
 
 /**
@@ -125,6 +199,7 @@ export function getCacheStats() {
  * Get related manga by shared genres/tags.
  */
 export async function getRelatedManga(id) {
+    if (isConsumetId(id)) return [];
     const key = `related_${id}`;
     return cached(key, CACHE_DETAIL, () => mdGetRelatedManga(id));
 }
